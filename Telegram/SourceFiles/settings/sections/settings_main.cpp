@@ -394,7 +394,7 @@ void BuildSectionButtons(SectionBuilder &builder) {
 		.title = tr::ayu_AyuPreferences(),
 		.targetSection = AyuMain::Id(),
 		.icon = { &st::menuIconPremium },
-		.keywords = { u"ayu"_q },
+		.keywords = { u"lumi"_q, u"lumigram"_q, u"ayu"_q },
 	});
 	builder.addSkip();
 	builder.addDivider();

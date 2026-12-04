@@ -1,0 +1,22 @@
+[Desktop Entry]
+Name=LumiGram Desktop
+Comment=Desktop version of LumiGram - ToS breaking Telegram client
+TryExec=LumiGram
+Exec=env DESKTOPINTEGRATION=1 LumiGram -- %U
+Icon=com.lumigram.desktop
+Terminal=false
+StartupWMClass=LumiGram
+Type=Application
+Categories=Chat;Network;InstantMessaging;Qt;
+MimeType=x-scheme-handler/tg;x-scheme-handler/tonsite;
+Keywords=tg;chat;im;messaging;messenger;sms;telegram;tdesktop;lumigram;
+Actions=quit;
+DBusActivatable=true
+SingleMainWindow=true
+X-GNOME-UsesNotifications=true
+X-GNOME-SingleWindow=true
+
+[Desktop Action quit]
+Exec=LumiGram -quit
+Name=Quit LumiGram
+Icon=application-exit
