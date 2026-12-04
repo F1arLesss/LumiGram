@@ -44,6 +44,78 @@ jobs:
         shell: cmd
 
     steps:
+      - name: Detect Windows SDK and Visual Studio toolset
+        shell: pwsh
+        run: |
+          $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+          $vswhere = Join-Path $installer 'vswhere.exe'
+          $setup = Join-Path $installer 'setup.exe'
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+
+          $vsPath = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)[0]
+          $vsVer = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion)[0]
+          if (-not $vsPath) {
+            throw "No Visual Studio installation with C++ tools found."
+          }
+          Write-Host "Found Visual Studio $vsVer at $vsPath"
+
+          $msvcRoot = Join-Path $vsPath 'VC\Tools\MSVC'
+          $toolset144 = Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue `
+            | Where-Object { $_.Name -like '14.44.*' } `
+            | Sort-Object Name -Descending `
+            | Select-Object -First 1
+
+          if ($toolset144) {
+            if ($env:BUILD_TYPE -eq 'Release') {
+              $atlHeader = Join-Path $toolset144.FullName 'atlmfc\include\atlbase.h'
+              if (-not (Test-Path $atlHeader) -and (Test-Path $setup)) {
+                $p = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList @(
+                  'modify', '--installPath', "`"$vsPath`"",
+                  '--add', 'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL',
+                  '--quiet', '--norestart', '--nocache'
+                )
+                if ($p.ExitCode -notin @(0, 3010)) {
+                  throw "Visual Studio ATL install exited with $($p.ExitCode)."
+                }
+              }
+            }
+            "VS_TOOLSET=14.44" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Using toolset 14.44 ($($toolset144.Name))"
+          } else {
+            $anyToolset = Get-ChildItem $msvcRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+            if (-not $anyToolset) {
+              throw "No MSVC toolset found under $msvcRoot"
+            }
+            if ($env:BUILD_TYPE -eq 'Release') {
+              $atlHeader = Join-Path $anyToolset.FullName 'atlmfc\include\atlbase.h'
+              if (-not (Test-Path $atlHeader) -and (Test-Path $setup)) {
+                $p = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList @(
+                  'modify', '--installPath', "`"$vsPath`"",
+                  '--add', 'Microsoft.VisualStudio.Component.VC.ATL',
+                  '--quiet', '--norestart', '--nocache'
+                )
+                if ($p.ExitCode -notin @(0, 3010)) {
+                  throw "Visual Studio default ATL install exited with $($p.ExitCode)."
+                }
+              }
+            }
+            "VS_TOOLSET=" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Using default VS toolset ($($anyToolset.Name))"
+          }
+
+          $sdkRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include'
+          $sdkDir = Get-ChildItem $sdkRoot -Directory | Where-Object { $_.Name -eq '10.0.26100.0' } | Select-Object -First 1
+          if (-not $sdkDir) {
+            $sdkDir = Get-ChildItem $sdkRoot -Directory | Where-Object { $_.Name -like '10.0.*' } | Sort-Object Name -Descending | Select-Object -First 1
+          }
+          if (-not $sdkDir) {
+            throw "No Windows SDK found under $sdkRoot"
+          }
+          "SDK=$($sdkDir.Name)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Using Windows SDK $($sdkDir.Name)"
+
       - name: Clean up preinstalled software
         shell: pwsh
         run: |
@@ -118,90 +190,6 @@ jobs:
         run: |
           cd "$TBUILD/$REPO_NAME"
           git submodule update --init --depth=1
-
-      - name: Detect Windows SDK and Visual Studio toolset
-        shell: pwsh
-        run: |
-          $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
-          $vswhere = Join-Path $installer 'vswhere.exe'
-          $setup = Join-Path $installer 'setup.exe'
-          if (-not (Test-Path $vswhere)) {
-            throw "vswhere.exe not found at $vswhere"
-          }
-
-          $vsPath = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)[0]
-          $vsVer = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion)[0]
-          if (-not $vsPath) {
-            throw "No Visual Studio installation with C++ tools found."
-          }
-          Write-Host "Found Visual Studio $vsVer at $vsPath"
-
-          $msvcRoot = Join-Path $vsPath 'VC\Tools\MSVC'
-          $toolset144 = Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue `
-            | Where-Object { $_.Name -like '14.44.*' } `
-            | Sort-Object Name -Descending `
-            | Select-Object -First 1
-
-          if (-not $toolset144 -and $vsVer -like '18.*' -and (Test-Path $setup)) {
-            $p = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList @(
-              'modify', '--installPath', "`"$vsPath`"",
-              '--add', 'Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64',
-              '--add', 'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL',
-              '--quiet', '--norestart', '--nocache'
-            )
-            if ($p.ExitCode -notin @(0, 3010)) {
-              throw "Visual Studio Installer exited with $($p.ExitCode)."
-            }
-            $toolset144 = Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue `
-              | Where-Object { $_.Name -like '14.44.*' } `
-              | Sort-Object Name -Descending `
-              | Select-Object -First 1
-          }
-
-          if ($toolset144) {
-            $atlHeader = Join-Path $toolset144.FullName 'atlmfc\include\atlbase.h'
-            if (-not (Test-Path $atlHeader) -and (Test-Path $setup)) {
-              $p = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList @(
-                'modify', '--installPath', "`"$vsPath`"",
-                '--add', 'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL',
-                '--quiet', '--norestart', '--nocache'
-              )
-              if ($p.ExitCode -notin @(0, 3010)) {
-                throw "Visual Studio ATL install exited with $($p.ExitCode)."
-              }
-            }
-            "VS_TOOLSET=14.44" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-            Write-Host "Using toolset 14.44 ($($toolset144.Name))"
-          } else {
-            $anyToolset = Get-ChildItem $msvcRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
-            if (-not $anyToolset) {
-              throw "No MSVC toolset found under $msvcRoot"
-            }
-            $atlHeader = Join-Path $anyToolset.FullName 'atlmfc\include\atlbase.h'
-            if (-not (Test-Path $atlHeader) -and (Test-Path $setup)) {
-              $p = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList @(
-                'modify', '--installPath', "`"$vsPath`"",
-                '--add', 'Microsoft.VisualStudio.Component.VC.ATL',
-                '--quiet', '--norestart', '--nocache'
-              )
-              if ($p.ExitCode -notin @(0, 3010)) {
-                throw "Visual Studio default ATL install exited with $($p.ExitCode)."
-              }
-            }
-            "VS_TOOLSET=" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-            Write-Host "Using default VS toolset ($($anyToolset.Name))"
-          }
-
-          $sdkRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include'
-          $sdkDir = Get-ChildItem $sdkRoot -Directory | Where-Object { $_.Name -eq '10.0.26100.0' } | Select-Object -First 1
-          if (-not $sdkDir) {
-            $sdkDir = Get-ChildItem $sdkRoot -Directory | Where-Object { $_.Name -like '10.0.*' } | Sort-Object Name -Descending | Select-Object -First 1
-          }
-          if (-not $sdkDir) {
-            throw "No Windows SDK found under $sdkRoot"
-          }
-          "SDK=$($sdkDir.Name)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "Using Windows SDK $($sdkDir.Name)"
 
       - name: Native Tools Command Prompt
         uses: Eden-CI/msvc-dev-cmd@1bd71f95d6f3d1b2b3395b335cc63bcdc90cf223
