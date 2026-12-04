@@ -1,0 +1,395 @@
+name: Build Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: Build configuration
+        required: true
+        type: choice
+        default: Debug
+        options:
+          - Debug
+          - Release
+      only_cache:
+        description: Only prepare and cache dependencies (skip app build)
+        required: false
+        type: boolean
+        default: false
+      publish_release:
+        description: Also upload portable zip to GitHub Releases
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-win-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-x64:
+    name: Windows x64 (${{ inputs.build_type || 'Debug' }})
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    env:
+      BUILD_TYPE: ${{ inputs.build_type || 'Debug' }}
+      PREPARE_PATH: "Telegram/build/prepare/prepare.py"
+
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - name: Clean up preinstalled software
+        shell: pwsh
+        run: |
+          $before = (Get-PSDrive C).Free / 1GB
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item `
+            "C:\Android\android-sdk", `
+            "C:\Program Files\dotnet", `
+            "C:\Miniconda", `
+            "C:\msys64", `
+            "$env:USERPROFILE\.cargo", `
+            "$env:USERPROFILE\.rustup", `
+            "$env:LOCALAPPDATA\Docker", `
+            "C:\ProgramData\DockerDesktop", `
+            "C:\Program Files\PostgreSQL", `
+            "C:\PostgreSQL", `
+            "C:\Program Files\MongoDB", `
+            "C:\Program Files\MySQL", `
+            "C:\ghcup", `
+            "C:\cabal", `
+            "C:\Program Files\LLVM", `
+            "C:\vcpkg", `
+            "C:\tools\kotlinc", `
+            "C:\tools\php", `
+            "C:\tools\Apache24", `
+            "C:\tools\nginx-*", `
+            "C:\selenium", `
+            "C:\SeleniumWebDrivers", `
+            "C:\Program Files\R", `
+            "C:\Program Files (x86)\R", `
+            "C:\rtools*", `
+            "C:\Program Files\Google\Chrome*", `
+            "C:\Program Files (x86)\Google\Chrome*", `
+            "C:\Program Files\Mozilla Firefox*", `
+            "C:\ProgramData\Package Cache" `
+            -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item `
+            C:\hostedtoolcache\windows\Go*, `
+            C:\hostedtoolcache\windows\Ruby*, `
+            C:\hostedtoolcache\windows\PyPy*, `
+            C:\hostedtoolcache\windows\Java_*, `
+            C:\hostedtoolcache\windows\NuGet* `
+            -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('Disk space: {0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+
+      - name: Setup Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Prepare directories
+        run: |
+          mkdir %userprofile%\TBuild\Libraries
+          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
+          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries\win64>>%GITHUB_ENV%
+
+      - name: Get repository name
+        shell: bash
+        run: echo "REPO_NAME=${GITHUB_REPOSITORY##*/}" >> "$GITHUB_ENV"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          path: ${{ env.TBUILD }}\${{ env.REPO_NAME }}
+
+      - name: Fetch top-level submodules
+        shell: bash
+        run: |
+          cd "$TBUILD/$REPO_NAME"
+          git submodule update --init --depth=1
+
+      - name: Detect Windows SDK and Visual Studio toolset
+        shell: pwsh
+        run: |
+          $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+          $vswhere = Join-Path $installer 'vswhere.exe'
+          $setup = Join-Path $installer 'setup.exe'
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+
+          $vsPath = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)[0]
+          $vsVer = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion)[0]
+          if (-not $vsPath) {
+            throw "No Visual Studio installation with C++ tools found."
+          }
+          Write-Host "Found Visual Studio $vsVer at $vsPath"
+
+          $msvcRoot = Join-Path $vsPath 'VC\Tools\MSVC'
+          $toolset144 = Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue `
+            | Where-Object { $_.Name -like '14.44.*' } `
+            | Sort-Object Name -Descending `
+            | Select-Object -First 1
+
+          if (-not $toolset144 -and $vsVer -like '18.*' -and (Test-Path $setup)) {
+            $p = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList @(
+              'modify', '--installPath', "`"$vsPath`"",
+              '--add', 'Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64',
+              '--add', 'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL',
+              '--quiet', '--norestart', '--nocache'
+            )
+            if ($p.ExitCode -notin @(0, 3010)) {
+              throw "Visual Studio Installer exited with $($p.ExitCode)."
+            }
+            $toolset144 = Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue `
+              | Where-Object { $_.Name -like '14.44.*' } `
+              | Sort-Object Name -Descending `
+              | Select-Object -First 1
+          }
+
+          if ($toolset144) {
+            $atlHeader = Join-Path $toolset144.FullName 'atlmfc\include\atlbase.h'
+            if (-not (Test-Path $atlHeader) -and (Test-Path $setup)) {
+              $p = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList @(
+                'modify', '--installPath', "`"$vsPath`"",
+                '--add', 'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL',
+                '--quiet', '--norestart', '--nocache'
+              )
+              if ($p.ExitCode -notin @(0, 3010)) {
+                throw "Visual Studio ATL install exited with $($p.ExitCode)."
+              }
+            }
+            "VS_TOOLSET=14.44" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Using toolset 14.44 ($($toolset144.Name))"
+          } else {
+            $anyToolset = Get-ChildItem $msvcRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+            if (-not $anyToolset) {
+              throw "No MSVC toolset found under $msvcRoot"
+            }
+            $atlHeader = Join-Path $anyToolset.FullName 'atlmfc\include\atlbase.h'
+            if (-not (Test-Path $atlHeader) -and (Test-Path $setup)) {
+              $p = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList @(
+                'modify', '--installPath', "`"$vsPath`"",
+                '--add', 'Microsoft.VisualStudio.Component.VC.ATL',
+                '--quiet', '--norestart', '--nocache'
+              )
+              if ($p.ExitCode -notin @(0, 3010)) {
+                throw "Visual Studio default ATL install exited with $($p.ExitCode)."
+              }
+            }
+            "VS_TOOLSET=" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Using default VS toolset ($($anyToolset.Name))"
+          }
+
+          $sdkRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include'
+          $sdkDir = Get-ChildItem $sdkRoot -Directory | Where-Object { $_.Name -eq '10.0.26100.0' } | Select-Object -First 1
+          if (-not $sdkDir) {
+            $sdkDir = Get-ChildItem $sdkRoot -Directory | Where-Object { $_.Name -like '10.0.*' } | Sort-Object Name -Descending | Select-Object -First 1
+          }
+          if (-not $sdkDir) {
+            throw "No Windows SDK found under $sdkRoot"
+          }
+          "SDK=$($sdkDir.Name)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Using Windows SDK $($sdkDir.Name)"
+
+      - name: Native Tools Command Prompt
+        uses: Eden-CI/msvc-dev-cmd@1bd71f95d6f3d1b2b3395b335cc63bcdc90cf223
+        with:
+          arch: x64
+          sdk: ${{ env.SDK }}
+          toolset: ${{ env.VS_TOOLSET }}
+
+      - name: Configure environment and cache key
+        shell: bash
+        run: |
+          if [ "$BUILD_TYPE" = "Debug" ]; then
+            while IFS= read -r cmake_file; do
+              sed -i '/CMAKE_${lang}_FLAGS_DEBUG_INIT/s/${_Zi}//' "$cmake_file"
+            done < <(find "/c/Program Files" "/c/Program Files (x86)" -name "Windows-MSVC.cmake" 2>/dev/null || true)
+          fi
+
+          {
+            sha256sum "$TBUILD/$REPO_NAME/$PREPARE_PATH" | awk '{ print $1 }'
+            echo "$SDK"
+            echo "$VS_TOOLSET"
+            echo "$BUILD_TYPE"
+          } > CACHE_KEY.txt
+          echo "CACHE_KEY=$(sha256sum CACHE_KEY.txt | awk '{ print $1 }')" >> "$GITHUB_ENV"
+
+          git config --global user.email "ci@lumigram.local"
+          git config --global user.name "LumiGram CI"
+
+      - name: Configure NuGet sources
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      - name: Restore ThirdParty cache
+        id: cache-third-party
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ runner.OS }}-${{ runner.arch }}-third-party-${{ env.CACHE_KEY }}
+          restore-keys: ${{ runner.OS }}-${{ runner.arch }}-third-party-
+
+      - name: Restore Libraries cache
+        id: cache-libs
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\*
+            !${{ env.LibrariesPath }}\cache_keys
+            !${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\*
+            !${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: ${{ runner.OS }}-x64-libs-${{ env.BUILD_TYPE }}-${{ env.CACHE_KEY }}
+          restore-keys: ${{ runner.OS }}-x64-libs-${{ env.BUILD_TYPE }}-
+
+      - name: Restore Qt cache
+        id: cache-qt
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: ${{ runner.OS }}-x64-qt-${{ env.BUILD_TYPE }}-${{ env.CACHE_KEY }}
+          restore-keys: ${{ runner.OS }}-x64-qt-${{ env.BUILD_TYPE }}-
+
+      - name: Prepare dependencies
+        run: |
+          set CARGO_INCREMENTAL=0
+          if "%BUILD_TYPE%"=="Debug" (
+            call "%TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat" skip-release silent
+          ) else (
+            call "%TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat" silent
+          )
+          if errorlevel 1 exit /b 1
+
+      - name: Prune intermediate library build files
+        shell: bash
+        run: |
+          find "$LibrariesPath" '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' ')' -type f ')' -o -empty ')' -delete
+          df -h
+
+      - name: Save ThirdParty cache
+        if: steps.cache-third-party.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ steps.cache-third-party.outputs.cache-primary-key }}
+
+      - name: Save Libraries cache
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\*
+            !${{ env.LibrariesPath }}\cache_keys
+            !${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\*
+            !${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: ${{ steps.cache-libs.outputs.cache-primary-key }}
+
+      - name: Save Qt cache
+        if: steps.cache-qt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: ${{ steps.cache-qt.outputs.cache-primary-key }}
+
+      - name: Configure and build LumiGram
+        if: ${{ !inputs.only_cache }}
+        run: |
+          cd /d "%TBUILD%\%REPO_NAME%\Telegram"
+          call configure.bat ^
+            x64 ^
+            -D TDESKTOP_API_ID=2040 ^
+            -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627 ^
+            -D CMAKE_CONFIGURATION_TYPES=%BUILD_TYPE% ^
+            -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=OFF ^
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=OFF
+          if errorlevel 1 exit /b 1
+          cmake --build ..\out --config %BUILD_TYPE% --target Telegram --parallel
+
+      - name: Package portable archive
+        if: ${{ !inputs.only_cache }}
+        shell: pwsh
+        run: |
+          $repoDir = Join-Path $env:TBUILD $env:REPO_NAME
+          $outConfigDir = Join-Path $repoDir "out\$($env:BUILD_TYPE)"
+          $exe = Get-ChildItem -Path (Join-Path $repoDir "out") -Filter "LumiGram.exe" -Recurse | Select-Object -First 1
+          if (-not $exe) {
+            throw "LumiGram.exe not found under $repoDir\out"
+          }
+          $updater = Get-ChildItem -Path $exe.DirectoryName -Filter "Updater.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+
+          $stageRoot = Join-Path $env:RUNNER_TEMP "portable"
+          $appDir = Join-Path $stageRoot "LumiGram"
+          $portableDir = Join-Path $appDir "TelegramForcePortable"
+          if (Test-Path $stageRoot) { Remove-Item $stageRoot -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          New-Item -ItemType File -Force -Path (Join-Path $portableDir ".keep") | Out-Null
+
+          Copy-Item $exe.FullName -Destination (Join-Path $appDir "LumiGram.exe")
+          if ($updater) {
+            Copy-Item $updater.FullName -Destination (Join-Path $appDir "Updater.exe")
+          }
+
+          $artifactDir = Join-Path $env:RUNNER_TEMP "artifact"
+          New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
+          $zipName = "LumiGram-win-x64-$($env:BUILD_TYPE).zip"
+          $zipPath = Join-Path $artifactDir $zipName
+          $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
+          if ($sevenZip) {
+            & $sevenZip.Source a -tzip -mx=9 "$zipPath" "$appDir"
+            if ($LASTEXITCODE -ne 0) {
+              Compress-Archive -Path $appDir -DestinationPath $zipPath -Force
+            }
+          } else {
+            Compress-Archive -Path $appDir -DestinationPath $zipPath -Force
+          }
+
+          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Upload build artifact
+        if: ${{ !inputs.only_cache }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumiGram-win-x64-${{ env.BUILD_TYPE }}
+          path: ${{ env.ZIP_PATH }}
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: ${{ !inputs.only_cache && inputs.publish_release }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "ci-$($env:BUILD_TYPE.ToLower())"
+          $exists = $true
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          if (-not $exists) {
+            gh release create $tag "$($env:ZIP_PATH)" `
+              --title "LumiGram Desktop CI ($($env:BUILD_TYPE))" `
+              --notes "Automated Windows x64 $($env:BUILD_TYPE) portable build from commit $($env:GITHUB_SHA)." `
+              --prerelease `
+              --target "$($env:GITHUB_REF_NAME)"
+          } else {
+            gh release upload $tag "$($env:ZIP_PATH)" --clobber
+          }
